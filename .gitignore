@@ -59,3 +59,8 @@ sessao_tiktok.json
 .env
 *.exe
 *.zip
+
+estoque_temas.txt
+historico_temas.txt
+data/insights_resumo.json
+data/relatorio_otimizacao_youtube.json
