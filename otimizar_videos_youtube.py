@@ -4,7 +4,7 @@
 otimizar_videos_youtube.py - Analisador e Otimizador de Títulos e Descrições para o YouTube (@um.lapso).
 - Conecta via YouTube Data API v3 com gerenciamento de canal.
 - Recupera todos os vídeos publicados no canal via playlist de uploads (baixo consumo de quota).
-- Avalia cada título e descrição com OpenAI (GPT-4o / GPT-4o-mini) segundo critérios de alto CTR e retenção.
+- Avalia cada título e descrição com Gemini (Free Tier) segundo critérios de alto CTR e retenção.
 - Reescreve títulos magnéticos e descrições estruturadas para os vídeos com títulos mornos/fracos.
 - Preserva timestamps e capítulos existentes nas descrições.
 - Suporta modo preview (--preview) com relatório detalhado e modo de aplicação oficial (--aplicar).
@@ -12,13 +12,11 @@ otimizar_videos_youtube.py - Analisador e Otimizador de Títulos e Descrições 
 
 import os
 import re
-import sys
 import json
 import time
 import argparse
 import logging
 from typing import Optional, Dict, Any, List
-from pathlib import Path
 from dotenv import load_dotenv
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -32,12 +30,13 @@ from googleapiclient.discovery import build
 from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import Request
 from google_auth_oauthlib.flow import InstalledAppFlow
-from openai import OpenAI
+from core.brain_gemini import avaliar_otimizacao_youtube
 
 SCOPES = [
     "https://www.googleapis.com/auth/youtube.upload",
-    "https://www.googleapis.com/auth/youtube"
+    "https://www.googleapis.com/auth/youtube",
 ]
+
 
 def obter_cliente_youtube(forcar_reauth: bool = False) -> Any:
     """
@@ -46,7 +45,7 @@ def obter_cliente_youtube(forcar_reauth: bool = False) -> Any:
     """
     token_candidates = [
         os.path.join(ROOT_DIR, "token_youtube.json"),
-        os.path.join(ROOT_DIR, "config", "token_youtube.json")
+        os.path.join(ROOT_DIR, "config", "token_youtube.json"),
     ]
     token_file = next((tc for tc in token_candidates if os.path.exists(tc)), token_candidates[0])
 
@@ -71,7 +70,7 @@ def obter_cliente_youtube(forcar_reauth: bool = False) -> Any:
         os.path.join(ROOT_DIR, "client_secrets.json"),
         os.path.join(ROOT_DIR, "config", "client_secrets.json"),
         os.path.join(ROOT_DIR, "client_secret.json"),
-        os.path.join(ROOT_DIR, "credenciais.json")
+        os.path.join(ROOT_DIR, "credenciais.json"),
     ]
     secrets_file = next((sc for sc in secrets_candidates if _is_oauth_client_file(sc)), None)
 
@@ -117,6 +116,7 @@ def obter_cliente_youtube(forcar_reauth: bool = False) -> Any:
 
     return build("youtube", "v3", credentials=creds)
 
+
 def listar_todos_videos_canal(youtube: Any, limite: Optional[int] = None) -> List[Dict[str, Any]]:
     """
     Recupera os vídeos publicados no canal utilizando a playlist de uploads do próprio canal.
@@ -143,7 +143,7 @@ def listar_todos_videos_canal(youtube: Any, limite: Optional[int] = None) -> Lis
             playlistId=uploads_playlist_id,
             part="snippet,contentDetails",
             maxResults=50,
-            pageToken=page_token
+            pageToken=page_token,
         ).execute()
 
         itens = res_itens.get("items", [])
@@ -156,7 +156,7 @@ def listar_todos_videos_canal(youtube: Any, limite: Optional[int] = None) -> Lis
                     "titulo_original": snippet.get("title", ""),
                     "descricao_original": snippet.get("description", ""),
                     "publicado_em": snippet.get("publishedAt", ""),
-                    "thumbnail_url": snippet.get("thumbnails", {}).get("high", {}).get("url", "")
+                    "thumbnail_url": snippet.get("thumbnails", {}).get("high", {}).get("url", ""),
                 })
 
             if limite and len(videos) >= limite:
@@ -169,7 +169,6 @@ def listar_todos_videos_canal(youtube: Any, limite: Optional[int] = None) -> Lis
         if not page_token:
             break
 
-    # Obtém detalhes adicionais (tags, categoryId) via videos().list em lotes de 50
     logger.info(f"[+] {len(videos)} vídeos localizados. Coletando metadados completos (tags, categorias)...")
     videos_completos = []
     for i in range(0, len(videos), 50):
@@ -187,7 +186,6 @@ def listar_todos_videos_canal(youtube: Any, limite: Optional[int] = None) -> Lis
             v["visualizacoes"] = int(stats.get("viewCount", 0))
             v["curtidas"] = int(stats.get("likeCount", 0))
             v["comentarios"] = int(stats.get("commentCount", 0))
-            # Garante que usamos o snippet oficial retornado por videos().list
             if snip.get("title"):
                 v["titulo_original"] = snip.get("title")
             if snip.get("description") is not None:
@@ -195,6 +193,7 @@ def listar_todos_videos_canal(youtube: Any, limite: Optional[int] = None) -> Lis
             videos_completos.append(v)
 
     return videos_completos
+
 
 def extrair_capitulos_preservados(descricao: str) -> str:
     """Extrai blocos de timestamps/capítulos existentes na descrição para não perdê-los."""
@@ -214,83 +213,30 @@ def extrair_capitulos_preservados(descricao: str) -> str:
             linhas_capitulos.append(l)
             continue
         if em_capitulos and not l.strip():
-            # linha em branco após capítulos pode indicar fim da seção
             continue
 
     if len(linhas_capitulos) >= 2:
         return "\n".join(linhas_capitulos).strip()
     return ""
 
-def avaliar_e_otimizar_video_ia(client: OpenAI, video: Dict[str, Any]) -> Dict[str, Any]:
+
+def avaliar_e_otimizar_video_ia(video: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Avalia a atratividade do vídeo com OpenAI e produz versão de alto CTR se necessário.
+    Avalia a atratividade do vídeo com Gemini (Free Tier) e produz versão de alto CTR se necessário.
     """
     titulo_antigo = video["titulo_original"]
     desc_antiga = video["descricao_original"]
     eh_short = "#Shorts" in titulo_antigo or "#shorts" in titulo_antigo or "#Shorts" in desc_antiga
-
     capitulos_existentes = extrair_capitulos_preservados(desc_antiga)
 
-    prompt_analise = f"""
-Você é o estrategista chefe de audiência e CTR do YouTube do canal '@um.lapso' (focado em mistérios cósmicos, física improvável, cenários hipotéticos extremos e ficção científica imersiva).
-
-Analise o vídeo a seguir:
-- TÍTULO ATUAL: "{titulo_antigo}"
-- DESCRIÇÃO ATUAL:
-\"\"\"
-{desc_antiga[:1200]}
-\"\"\"
-- TIPO: {"YouTube Shorts (Vertical)" if eh_short else "Vídeo Padrão / Documentário Horizontal (16:9)"}
-- VISUALIZAÇÕES ATUAIS: {video.get('visualizacoes', 0)}
-
-SUA MISSÃO:
-1. Avalie a qualidade de atratividade e retenção do título atual em uma nota de 1 a 10.
-   - Títulos fracos: genéricos, descritivos demais, poéticos abstratos ("Um Mundo de Luz", "A Alinhamento Cósmico", "O Mistério da Estrela").
-   - Títulos fortes: despertam curiosidade visceral imediata, mostram paradoxo, tempo limite ou números chocantes ("Em quanto tempo a Terra congelaria se o Sol sumisse?", "E se a gravidade invertesse por 5 segundos?").
-2. Se a nota for menor que 8, reescreva o TÍTULO para atingir ALTÍSSIMO CTR:
-   - Tamanho: até 70 caracteres (máximo absoluto para não cortar no mobile).
-   - Estilo: Provocativo, misterioso, visceral, contraintuitivo.
-   - NÃO faça clickbait mentiroso; ancore no tema do vídeo.
-   - Se for Shorts, mantenha a hashtag #Shorts no final do título. Se for vídeo longo horizontal, NUNCA use #Shorts.
-3. Reescreva a DESCRIÇÃO para maximizar engajamento:
-   - Linhas 1-2: Gancho irresistível para os primeiros segundos de leitura.
-   - Parágrafo 2: Sinopse rápida da premissa científica/hipotética.
-   - Chamada para comentários: Uma pergunta concreta de escolha polarizadora para o público responder.
-   - Seções de capítulos (se fornecidas): DEVEM ser mantidas exatamente onde estão.
-   - Bloco final de 4 a 6 tags estratégicas (ex: #umlapso #misterio #curiosidades #ciencia #universo).
-4. Sugira 8 a 12 tags de busca otimizadas.
-
-Capítulos a preservar na descrição (se houver):
-\"\"\"
-{capitulos_existentes}
-\"\"\"
-
-Retorne EXCLUSIVAMENTE um objeto JSON:
-{{
-  "nota_atual": <inteiro de 1 a 10>,
-  "precisa_otimizar": <true ou false>,
-  "motivo_diagnostico": "<1 a 2 frases explicando por que o título atual atrai ou afasta espectadores>",
-  "titulo_otimizado": "<novo título de alto impacto até 70 chars>",
-  "descricao_otimizada": "<nova descrição completa e formatada>",
-  "tags_otimizadas": ["tag1", "tag2", "tag3", "tag4", "tag5", "tag6", "tag7", "tag8"]
-}}
-"""
     try:
-        res = client.chat.completions.create(
-            model="gpt-4o-mini",
-            response_format={"type": "json_object"},
-            messages=[{"role": "user", "content": prompt_analise}],
-            temperature=0.75
+        return avaliar_otimizacao_youtube(
+            titulo_atual=titulo_antigo,
+            descricao_atual=desc_antiga,
+            eh_short=eh_short,
+            visualizacoes=video.get("visualizacoes", 0),
+            capitulos_existentes=capitulos_existentes,
         )
-        dados = json.loads(res.choices[0].message.content)
-
-        # Se houver capítulos preservados e eles não constarem na descrição gerada, anexa-os
-        desc_otimizada = dados.get("descricao_otimizada", desc_antiga)
-        if capitulos_existentes and capitulos_existentes not in desc_otimizada:
-            desc_otimizada = desc_otimizada.strip() + "\n\n" + capitulos_existentes
-
-        dados["descricao_otimizada"] = desc_otimizada
-        return dados
     except Exception as e:
         logger.warning(f"[!] Falha ao otimizar vídeo '{titulo_antigo}': {e}")
         return {
@@ -299,10 +245,18 @@ Retorne EXCLUSIVAMENTE um objeto JSON:
             "motivo_diagnostico": f"Erro na análise: {e}",
             "titulo_otimizado": titulo_antigo,
             "descricao_otimizada": desc_antiga,
-            "tags_otimizadas": video.get("tags_originais", [])
+            "tags_otimizadas": video.get("tags_originais", []),
         }
 
-def aplicar_atualizacao_video(youtube: Any, video_id: str, novo_titulo: str, nova_descricao: str, tags: List[str], categoria_id: str = "27") -> bool:
+
+def aplicar_atualizacao_video(
+    youtube: Any,
+    video_id: str,
+    novo_titulo: str,
+    nova_descricao: str,
+    tags: List[str],
+    categoria_id: str = "27",
+) -> bool:
     """Atualiza o snippet do vídeo no YouTube via videos().update."""
     body = {
         "id": video_id,
@@ -310,8 +264,8 @@ def aplicar_atualizacao_video(youtube: Any, video_id: str, novo_titulo: str, nov
             "title": novo_titulo[:100],
             "description": nova_descricao,
             "tags": tags[:30],
-            "categoryId": categoria_id
-        }
+            "categoryId": categoria_id,
+        },
     }
     try:
         youtube.videos().update(part="snippet", body=body).execute()
@@ -320,19 +274,18 @@ def aplicar_atualizacao_video(youtube: Any, video_id: str, novo_titulo: str, nov
         logger.error(f"[-] Erro ao atualizar vídeo {video_id}: {e}")
         return False
 
+
 def executar_otimizacao_canal(
     aplicar: bool = False,
     limite: Optional[int] = None,
     nota_corte: int = 7,
     video_id_especifico: Optional[str] = None,
-    forcar_reauth: bool = False
+    forcar_reauth: bool = False,
 ):
     """Fluxo principal de auditoria e otimização dos vídeos do YouTube."""
-    api_key_openai = os.getenv("OPENAI_API_KEY")
-    if not api_key_openai:
-        raise RuntimeError("OPENAI_API_KEY ausente no arquivo .env.")
+    if not os.getenv("GEMINI_API_KEY", "").strip():
+        raise RuntimeError("GEMINI_API_KEY ausente no arquivo .env.")
 
-    client_ai = OpenAI(api_key=api_key_openai)
     youtube = obter_cliente_youtube(forcar_reauth=forcar_reauth)
 
     print("\n" + "=" * 70)
@@ -358,7 +311,7 @@ def executar_otimizacao_canal(
             "categoria_id": snip.get("categoryId", "27"),
             "visualizacoes": int(stats.get("viewCount", 0)),
             "curtidas": int(stats.get("likeCount", 0)),
-            "comentarios": int(stats.get("commentCount", 0))
+            "comentarios": int(stats.get("commentCount", 0)),
         }]
     else:
         videos = listar_todos_videos_canal(youtube, limite=limite)
@@ -367,7 +320,7 @@ def executar_otimizacao_canal(
         logger.info("[*] Nenhum vídeo encontrado para processar no canal.")
         return
 
-    logger.info(f"[*] Analisando e gerando sugestões para {len(videos)} vídeos...\n")
+    logger.info(f"[*] Analisando e gerando sugestões via Gemini para {len(videos)} vídeos...\n")
 
     relatorio = []
     otimizados_cont = 0
@@ -377,7 +330,7 @@ def executar_otimizacao_canal(
         t_antigo = v["titulo_original"]
         logger.info(f"[{idx}/{len(videos)}] Analisando: \"{t_antigo[:50]}...\" (Views: {v.get('visualizacoes', 0)})")
 
-        resultado_ia = avaliar_e_otimizar_video_ia(client_ai, v)
+        resultado_ia = avaliar_e_otimizar_video_ia(v)
         nota = resultado_ia.get("nota_atual", 10)
         motivo = resultado_ia.get("motivo_diagnostico", "")
         t_novo = resultado_ia.get("titulo_otimizado", t_antigo).strip()
@@ -397,7 +350,7 @@ def executar_otimizacao_canal(
             "descricao_antiga": v["descricao_original"],
             "descricao_nova": d_nova,
             "tags_novas": tags_novas,
-            "atualizado_no_youtube": False
+            "atualizado_no_youtube": False,
         }
 
         print("-" * 70)
@@ -422,18 +375,17 @@ def executar_otimizacao_canal(
                     novo_titulo=t_novo,
                     nova_descricao=d_nova,
                     tags=tags_novas,
-                    categoria_id=v.get("categoria_id", "27")
+                    categoria_id=v.get("categoria_id", "27"),
                 )
                 if sucesso:
                     logger.info(f"  [✔] Vídeo {v_id} atualizado com sucesso no YouTube!")
                     item_relatorio["atualizado_no_youtube"] = True
                 else:
                     logger.warning(f"  [-] Falha ao atualizar vídeo {v_id} no YouTube.")
-                time.sleep(1)  # Intervalo de cortesia para quota de API
+                time.sleep(1)
 
         relatorio.append(item_relatorio)
 
-    # Salva relatório de auditoria
     os.makedirs(os.path.join(ROOT_DIR, "data"), exist_ok=True)
     caminho_relatorio = os.path.join(ROOT_DIR, "data", "relatorio_otimizacao_youtube.json")
     with open(caminho_relatorio, "w", encoding="utf-8") as f:
@@ -447,10 +399,11 @@ def executar_otimizacao_canal(
         atualizados_sucesso = sum(1 for r in relatorio if r.get("atualizado_no_youtube"))
         print(f"Vídeos Atualizados no YT   : {atualizados_sucesso}/{otimizados_cont}")
     else:
-        print(f"Ação Executada             : Simulação concluída. Nenhum dado foi alterado.")
-        print(f"Para aplicar as mudanças   : Execute com a flag --aplicar")
+        print("Ação Executada             : Simulação concluída. Nenhum dado foi alterado.")
+        print("Para aplicar as mudanças   : Execute com a flag --aplicar")
     print(f"Relatório salvo em         : {caminho_relatorio}")
     print("=" * 70 + "\n")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Otimizador de Títulos e Descrições do YouTube (@um.lapso)")
@@ -463,12 +416,10 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
 
-    # Se --aplicar não for passado explicitamente, roda em preview por segurança
-    modo_aplicar = args.aplicar
     executar_otimizacao_canal(
-        aplicar=modo_aplicar,
+        aplicar=args.aplicar,
         limite=args.limite,
         nota_corte=args.nota_corte,
         video_id_especifico=args.video_id,
-        forcar_reauth=args.reauth
+        forcar_reauth=args.reauth,
     )
