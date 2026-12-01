@@ -1,17 +1,9 @@
 #!/usr/bin/env python3
 # =============================================================================
-# repost_engine.py  —  v3  (comportamento humano, multi-ação por sessão)
+# repost_engine.py  —  v3.1  (Gemini Free Tier + Priorização por Engajamento)
 # =============================================================================
 # Autodeteção: detecta BOTDIR via __file__, carrega config.env do próprio bot.
 # Sem caminhos fixos — portátil entre qualquer bot da home.
-#
-# Novidade v3: sessão com comportamento humano simulado
-#   - Cada execução decide quantas ações fazer (1–N) e quando
-#   - Intervalos variáveis com distribuição não-uniforme (curtos + longos)
-#   - Probabilidade de "pausa inesperada" entre ações (simula distração)
-#   - Probabilidade de encerrar cedo (simula humano que para no meio)
-#   - Horários aleatórios controlados por cron com janela ampla
-#   - Todas as configurações via config.env, sem tocar no bot principal
 # =============================================================================
 
 import os
@@ -22,6 +14,7 @@ import logging
 import sqlite3
 import tempfile
 import subprocess
+import argparse
 import warnings
 from datetime import datetime
 from pathlib import Path
@@ -49,28 +42,26 @@ BOTDIR: Path = Path(__file__).resolve().parent
 # =============================================================================
 
 _KEY_ALIASES = {
-    "IG_USER":            "IGUSER",
-    "IG_PASS":            "IGPASS",
-    "OPENAI_KEY":         "OPENAIKEY",
-    "OPENAI_API_KEY":     "OPENAIKEY",
-    "OPEN_AI_KEY":        "OPENAIKEY",
-    "TELEGRAM_BOT_TOKEN": "TELEGRAMBOTTOKEN",
-    "TELEGRAM_CHAT_ID":   "TELEGRAMCHATID",
-    "META_ACCESS_TOKEN":   "META_ACCESS_TOKEN",
-    "ACCESS_TOKEN":        "META_ACCESS_TOKEN",
+    "IG_USER":                "IGUSER",
+    "IG_PASS":                "IGPASS",
+    "GEMINI_API_KEY":         "GEMINI_API_KEY",
+    "TELEGRAM_BOT_TOKEN":     "TELEGRAMBOTTOKEN",
+    "TELEGRAM_CHAT_ID":       "TELEGRAMCHATID",
+    "META_ACCESS_TOKEN":      "META_ACCESS_TOKEN",
+    "ACCESS_TOKEN":           "META_ACCESS_TOKEN",
     "INSTAGRAM_ACCESS_TOKEN": "META_ACCESS_TOKEN",
-    "INSTAGRAM_ACCOUNT_ID": "INSTAGRAM_ACCOUNT_ID",
-    "IG_ACCOUNT_ID":       "INSTAGRAM_ACCOUNT_ID",
+    "INSTAGRAM_ACCOUNT_ID":   "INSTAGRAM_ACCOUNT_ID",
+    "IG_ACCOUNT_ID":          "INSTAGRAM_ACCOUNT_ID",
     "META_GRAPH_API_VERSION": "META_GRAPH_VERSION",
-    "META_GRAPH_VERSION": "META_GRAPH_VERSION",
-    "BOT_BASEDIR":        "BOT_BASEDIR",
-    "BOT_CONFIGDIR":      "BOT_CONFIGDIR",
-    "BOT_DBDIR":          "BOT_DBDIR",
-    "BOT_LOGDIR":         "BOT_LOGDIR",
-    "BOT_TEMPDIR":        "BOT_TEMPDIR",
-    "BOT_SESSIONPATH":    "BOT_SESSIONPATH",
-    "UMLAPSO_BASEDIR":    "BOT_BASEDIR",
-    "QUIZBOT_BASEDIR":    "BOT_BASEDIR",
+    "META_GRAPH_VERSION":     "META_GRAPH_VERSION",
+    "BOT_BASEDIR":            "BOT_BASEDIR",
+    "BOT_CONFIGDIR":          "BOT_CONFIGDIR",
+    "BOT_DBDIR":              "BOT_DBDIR",
+    "BOT_LOGDIR":             "BOT_LOGDIR",
+    "BOT_TEMPDIR":            "BOT_TEMPDIR",
+    "BOT_SESSIONPATH":        "BOT_SESSIONPATH",
+    "UMLAPSO_BASEDIR":        "BOT_BASEDIR",
+    "QUIZBOT_BASEDIR":        "BOT_BASEDIR",
 }
 
 
@@ -148,6 +139,7 @@ def _cfg(key: str, default: str = "") -> str:
         return _config[alias] or default
     return os.getenv(key, default)
 
+
 # =============================================================================
 # RESOLUÇÃO DE PATHS
 # =============================================================================
@@ -178,6 +170,7 @@ def _ensure_dirs() -> None:
     for d in (_CONFIGDIR, _DBDIR, _LOGDIR, _TEMPDIR):
         d.mkdir(parents=True, exist_ok=True)
 
+
 # =============================================================================
 # CREDENCIAIS
 # =============================================================================
@@ -187,15 +180,6 @@ IGPASS               = _cfg("IGPASS")
 META_ACCESS_TOKEN    = _cfg("META_ACCESS_TOKEN") or _cfg("ACCESS_TOKEN") or _cfg("INSTAGRAM_ACCESS_TOKEN")
 INSTAGRAM_ACCOUNT_ID = _cfg("INSTAGRAM_ACCOUNT_ID") or _cfg("IG_ACCOUNT_ID")
 META_GRAPH_VERSION   = _cfg("META_GRAPH_VERSION") or _cfg("META_GRAPH_API_VERSION", "v26.0")
-OPENAIKEY            = (
-    _cfg("OPENAI_API_KEY") or 
-    _cfg("OPENAIKEY") or 
-    _cfg("OPENAI_KEY") or 
-    os.getenv("OPENAI_API_KEY") or 
-    os.getenv("OPENAIKEY") or 
-    ""
-)
-PERPLEXITY_KEY       = _cfg("PERPLEXITY_KEY")
 TELEGRAMBOTTOKEN     = _cfg("TELEGRAMBOTTOKEN")
 TELEGRAMCHATID       = _cfg("TELEGRAMCHATID")
 
@@ -212,13 +196,13 @@ except: REPOST_LOOKBACK_AMOUNT = 30
 try:    REPOST_NO_REPEAT_DAYS = int(_cfg("REPOST_NO_REPEAT_DAYS", "7"))
 except: REPOST_NO_REPEAT_DAYS = 7
 
-try:    CUTOFFHOUR = int(_cfg("CUTOFFHOUR", "23"))  # Pausa noturna às 23h
+try:    CUTOFFHOUR = int(_cfg("CUTOFFHOUR", "23"))
 except: CUTOFFHOUR = 23
 
-try:    RESUMEHOUR = int(_cfg("RESUMEHOUR", "6"))   # Retomada matutina às 06h
+try:    RESUMEHOUR = int(_cfg("RESUMEHOUR", "6"))
 except: RESUMEHOUR = 6
 
-try:    REPOST_REST_PROB = float(_cfg("REPOST_REST_PROB", "0.0"))  # 0.0 para execução consistente via Cron
+try:    REPOST_REST_PROB = float(_cfg("REPOST_REST_PROB", "0.0"))
 except: REPOST_REST_PROB = 0.0
 
 try:    REPOST_MODE_PROB_SAME = float(_cfg("REPOST_MODE_PROB_SAME", "0.45"))
@@ -233,42 +217,33 @@ except: REPOST_DELAY_MIN = 20
 try:    REPOST_DELAY_MAX = int(_cfg("REPOST_DELAY_MAX", "75"))
 except: REPOST_DELAY_MAX = 75
 
-# ── Configurações por sessão (1 repost por acionamento do cron a cada 1h30) ───
-
 try:    SESSION_ACTIONS_MIN = int(_cfg("REPOST_SESSION_ACTIONS_MIN", "1"))
 except: SESSION_ACTIONS_MIN = 1
 
 try:    SESSION_ACTIONS_MAX = int(_cfg("REPOST_SESSION_ACTIONS_MAX", "1"))
 except: SESSION_ACTIONS_MAX = 1
 
-# Intervalo curto entre ações consecutivas (segundos) — simula "fez dois seguidos"
 try:    SESSION_SHORT_DELAY_MIN = int(_cfg("REPOST_SHORT_DELAY_MIN", "30"))
 except: SESSION_SHORT_DELAY_MIN = 30
 
 try:    SESSION_SHORT_DELAY_MAX = int(_cfg("REPOST_SHORT_DELAY_MAX", "90"))
 except: SESSION_SHORT_DELAY_MAX = 90
 
-# Intervalo longo entre ações — simula "parou e voltou depois"
 try:    SESSION_LONG_DELAY_MIN = int(_cfg("REPOST_LONG_DELAY_MIN", "600"))
-except: SESSION_LONG_DELAY_MIN = 600   # 10 min
+except: SESSION_LONG_DELAY_MIN = 600
 
 try:    SESSION_LONG_DELAY_MAX = int(_cfg("REPOST_LONG_DELAY_MAX", "1800"))
-except: SESSION_LONG_DELAY_MAX = 1800  # 30 min
+except: SESSION_LONG_DELAY_MAX = 1800
 
-# Probabilidade de usar delay longo (vs curto) entre ações
 try:    SESSION_LONG_DELAY_PROB = float(_cfg("REPOST_LONG_DELAY_PROB", "0.30"))
 except: SESSION_LONG_DELAY_PROB = 0.30
 
-# Probabilidade de encerrar a sessão mais cedo (após cada ação)
 try:    SESSION_EARLY_STOP_PROB = float(_cfg("REPOST_EARLY_STOP_PROB", "0.20"))
 except: SESSION_EARLY_STOP_PROB = 0.20
 
-# Probabilidade de pular uma ação planejada (simula "decidiu não postar agora")
-try:    SESSION_SKIP_PROB = float(_cfg("REPOST_SKIP_PROB", "0.0"))  # 0.0 para garantir disparo pontual do cron
+try:    SESSION_SKIP_PROB = float(_cfg("REPOST_SKIP_PROB", "0.0"))
 except: SESSION_SKIP_PROB = 0.0
 
-# Delay inicial aleatório antes da 1ª ação da sessão (segundos)
-# Leve jitter natural de até 60 segundos
 try:    SESSION_INITIAL_DELAY_MIN = int(_cfg("REPOST_INITIAL_DELAY_MIN", "0"))
 except: SESSION_INITIAL_DELAY_MIN = 0
 
@@ -284,7 +259,7 @@ REPOST_CAPTION_PROMPT = _cfg(
         "Formato de destino: {formato}\n\n"
         "Regras:\n"
         "- Maximo 2 frases curtas\n"
-        "- Tom divertido e direto\n"
+        "- Tom enigmatico e direto\n"
         "- Incentive interacao\n"
         "- Inclua 3 a 5 hashtags relevantes ao final\n"
         "- NAO repita palavra por palavra a legenda original\n"
@@ -320,47 +295,17 @@ log("INIT: @" + (IGUSER or "?") +
     " | Reels=" + str(REPOST_REELS_ENABLED))
 
 # =============================================================================
-# IA — GERAÇÃO DE LEGENDA
+# IA — GERAÇÃO DE LEGENDA (100% GEMINI FREE TIER)
 # =============================================================================
 
-_ai_perplexity = None
-_ai_openai     = None
-_ai_client     = None
-
-try:
-    from openai import OpenAI as _OpenAI
-    # Modelo Obrigatório de IA: OpenAI (gpt-4o-mini)
-    _ai_perplexity = None
-    if OPENAIKEY:
-        _ai_openai = _OpenAI(api_key=OPENAIKEY)
-    _ai_client = _ai_openai
-except ImportError:
-    log("INIT: openai nao instalado — modo NEW desabilitado.", "warning")
-
-
 def gerar_legenda_repost(caption_original, formato: str) -> str:
-    if not _ai_client:
+    try:
+        from core.brain_gemini import gerar_legenda_story_gemini
+        return gerar_legenda_story_gemini(caption_original or "", REPOST_CAPTION_PROMPT)
+    except Exception as e:
+        log("IA: Gemini falhou na legenda de repost (" + str(e) + ")", "warning")
         return ""
-    ctx = caption_original[:300] if caption_original else "(sem legenda original)"
-    prompt = REPOST_CAPTION_PROMPT.format(
-        caption_original=ctx,
-        formato=formato,
-    )
 
-    def _call(client, model: str) -> str:
-        return client.chat.completions.create(
-            model=model,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.7,
-            max_tokens=120,
-        ).choices[0].message.content.strip()
-
-    if _ai_openai:
-        try:
-            return _call(_ai_openai, "gpt-4o-mini")
-        except Exception as e:
-            log("IA: OpenAI (gpt-4o-mini) falhou (" + str(e) + ")", "error")
-    return ""
 
 # =============================================================================
 # BANCO DE DADOS
@@ -403,6 +348,7 @@ def _registrar(conn: sqlite3.Connection, media_id: str,
     )
     conn.commit()
 
+
 # =============================================================================
 # UTILITÁRIOS
 # =============================================================================
@@ -410,10 +356,8 @@ def _registrar(conn: sqlite3.Connection, media_id: str,
 def _dentro_do_horario() -> bool:
     h = datetime.now().hour
     if CUTOFFHOUR > RESUMEHOUR:
-        # Ex: silêncio das 23h às 06h da manhã
         return not (h >= CUTOFFHOUR or h < RESUMEHOUR)
     else:
-        # Ex: silêncio de 01h às 06h da manhã
         return not (CUTOFFHOUR <= h < RESUMEHOUR)
 
 
@@ -465,12 +409,12 @@ def _rm(path) -> None:
         except Exception:
             pass
 
+
 # =============================================================================
 # DELAYS HUMANOS
 # =============================================================================
 
 def _delay_inicial() -> None:
-    """Delay aleatório antes da 1ª ação — desacopla o horário exato do cron."""
     d = random.randint(SESSION_INITIAL_DELAY_MIN, SESSION_INITIAL_DELAY_MAX)
     if d > 0:
         log("SESSAO: Delay inicial de " + str(d) + "s antes de comecar...")
@@ -478,17 +422,12 @@ def _delay_inicial() -> None:
 
 
 def _delay_entre_acoes(acao_num: int, total: int) -> None:
-    """
-    Escolhe entre delay curto e delay longo de forma ponderada.
-    Distribuição não-uniforme: favorece delays curtos mas inclui pausas longas.
-    """
     usar_longo = random.random() < SESSION_LONG_DELAY_PROB
 
     if usar_longo:
         d = random.randint(SESSION_LONG_DELAY_MIN, SESSION_LONG_DELAY_MAX)
         tipo = "longo"
     else:
-        # Delay curto com leve variação gaussiana para não ser uniforme
         base = random.randint(SESSION_SHORT_DELAY_MIN, SESSION_SHORT_DELAY_MAX)
         jitter = int(random.gauss(0, base * 0.15))
         d = max(10, base + jitter)
@@ -499,6 +438,7 @@ def _delay_entre_acoes(acao_num: int, total: int) -> None:
         "(acao " + str(acao_num) + "/" + str(total) + ")..."
     )
     time.sleep(d)
+
 
 # =============================================================================
 # RESOLUÇÃO DO BINÁRIO DO FFMPEG
@@ -513,6 +453,7 @@ def _obter_caminho_ffmpeg() -> str:
         if c.is_file():
             return str(c)
     return "ffmpeg"
+
 
 # =============================================================================
 # DOWNLOAD E CONVERSÃO DE VÍDEO
@@ -537,10 +478,6 @@ def _download_video(video_url: str, suffix: str = "_orig.mp4"):
 
 
 def _adaptar_para_story(video_url: str):
-    """
-    Adapta o vídeo para o formato Story 9:16 (1080x1920) com h264/aac e faststart.
-    Retorna (caminho_adaptado, caminho_orig) para permitir fallback seguro.
-    """
     src = _download_video(video_url, "_story_src.mp4")
     if not src:
         return None, None
@@ -573,7 +510,6 @@ def _adaptar_para_story(video_url: str):
 
 
 def _adaptar_para_reels(video_url: str):
-    """Garante que o vídeo de Reels esteja estritamente no padrão 1080x1920 vertical com faststart."""
     src = _download_video(video_url, "_reels_src.mp4")
     if not src:
         return None, None
@@ -604,16 +540,17 @@ def _adaptar_para_reels(video_url: str):
         log("REELS: Aviso na adaptacao FFmpeg (" + str(e) + "). Usando original.", "warning")
         return None, src
 
+
 # =============================================================================
-# SELEÇÃO INTELIGENTE DE MÍDIA VIA META GRAPH API
+# SELEÇÃO INTELIGENTE DE MÍDIA VIA META GRAPH API (PRIORIZANDO ENGAJAMENTO)
 # =============================================================================
 
 def _selecionar_midia(cl, conn: sqlite3.Connection, ja_usadas: set):
     """
     Seleciona uma mídia do perfil via Meta Graph API que:
-    - Seja vídeo (media_type == 'VIDEO')
-    - Não tenha sido repostada nos últimos N dias (banco)
-    - Não tenha sido usada nesta mesma sessão (ja_usadas)
+    - Seja vídeo (VIDEO / REELS)
+    - Não tenha sido repostada nos últimos N dias
+    - Prioriza os vídeos com maior engajamento (likes + comentários * 4)
     """
     token = cl.get("token")
     account_id = cl.get("account_id")
@@ -622,7 +559,7 @@ def _selecionar_midia(cl, conn: sqlite3.Connection, ja_usadas: set):
     try:
         url = f"https://graph.facebook.com/{version}/{account_id}/media"
         params = {
-            "fields": "id,caption,media_type,media_url,permalink,timestamp",
+            "fields": "id,caption,media_type,media_url,permalink,timestamp,like_count,comments_count",
             "limit": REPOST_LOOKBACK_AMOUNT,
             "access_token": token,
         }
@@ -638,7 +575,6 @@ def _selecionar_midia(cl, conn: sqlite3.Connection, ja_usadas: set):
         log("SELECAO: Nenhum video encontrado no perfil via Meta Graph API.", "warning")
         return None
 
-    # Prioridade Única: não usada na sessão atual E não repostada recentemente E não presente no histórico central
     disponiveis = []
     for m in videos:
         mid_str = str(m.get("id"))
@@ -651,22 +587,31 @@ def _selecionar_midia(cl, conn: sqlite3.Connection, ja_usadas: set):
             continue
         disponiveis.append(m)
 
-    # NUNCA permitir fallback para repostar os mesmos vídeos em loop
     if not disponiveis:
         log("SELECAO: [SKIP] Não há vídeos inéditos para repostar (todos já constam no histórico/banco). Bloqueando envio para impedir shadowban/duplicações.", "warning")
         return None
 
-    escolhida = random.choice(disponiveis)
-    log("SELECAO: Escolhida ID=" + str(escolhida.get("id")) +
-        " (" + str(len(disponiveis)) + " candidatas).")
+    # Ordena por engajamento (likes + comentários com peso 4) e escolhe entre o Top 5
+    disponiveis.sort(
+        key=lambda x: int(x.get("like_count", 0) or 0) + (int(x.get("comments_count", 0) or 0) * 4),
+        reverse=True,
+    )
+    escolhida = random.choice(disponiveis[:5])
+    likes_esc = int(escolhida.get("like_count", 0) or 0)
+    comms_esc = int(escolhida.get("comments_count", 0) or 0)
 
-    # Mapeia propriedades para manter compatibilidade de interface
+    log(
+        "SELECAO: Escolhida ID=" + str(escolhida.get("id")) +
+        f" (Likes={likes_esc}, Comments={comms_esc} | Top {min(5, len(disponiveis))} de {len(disponiveis)} candidatas)."
+    )
+
     return {
         "id": escolhida.get("id"),
         "media_id": escolhida.get("id"),
         "video_url": escolhida.get("media_url"),
         "caption_text": escolhida.get("caption", ""),
     }
+
 
 # =============================================================================
 # PUBLICAÇÃO EM STORY VIA META GRAPH API
@@ -686,7 +631,6 @@ def _postar_story(cl, media, legenda: str) -> bool:
     adapted_video, orig_video = _adaptar_para_story(str(video_url))
     candidatos_video = [f for f in (adapted_video, orig_video) if f and os.path.exists(f)]
 
-    # Trava anti-duplicidade estrita
     for v_chk in candidatos_video:
         is_dup, motivo = verificar_duplicidade(v_chk, "instagram")
         if is_dup:
@@ -696,7 +640,6 @@ def _postar_story(cl, media, legenda: str) -> bool:
     container_id = None
 
     try:
-        # Tentativa 1: Resumable Upload Oficial com bytes locais (adaptado ou original)
         for v_path in candidatos_video:
             try:
                 tipo_arquivo = "adaptado" if v_path == adapted_video else "original"
@@ -735,7 +678,6 @@ def _postar_story(cl, media, legenda: str) -> bool:
             except Exception as up_err:
                 log(f"STORY: Aviso no Rupload ({up_err}).", "warning")
 
-        # Tentativa 2: Fallback via video_url direta (caso rupload falhe)
         if not container_id:
             log("STORY: Tentando container de Story via URL direta...")
             res = requests.post(
@@ -754,7 +696,6 @@ def _postar_story(cl, media, legenda: str) -> bool:
             log("STORY: Falha ao obter container_id na Meta Graph API.", "error")
             return False
 
-        # Polling status do processamento
         published = False
         for i in range(30):
             time.sleep(5)
@@ -806,6 +747,7 @@ def _postar_story(cl, media, legenda: str) -> bool:
         if orig_video:
             _rm(orig_video)
 
+
 # =============================================================================
 # PUBLICAÇÃO EM REELS VIA META GRAPH API
 # =============================================================================
@@ -821,11 +763,9 @@ def _postar_reels(cl, media, legenda: str) -> bool:
     version = cl.get("version", META_GRAPH_VERSION)
     base_url = f"https://graph.facebook.com/{version}/{account_id}"
 
-    # Adapta o vídeo para padrão obrigatório do Reels (1080x1920, 9:16, faststart)
     adapted_video, orig_video = _adaptar_para_reels(str(video_url))
     candidatos_video = [f for f in (adapted_video, orig_video) if f and os.path.exists(f)]
 
-    # Trava anti-duplicidade estrita
     for v_chk in candidatos_video:
         is_dup, motivo = verificar_duplicidade(v_chk, "instagram")
         if is_dup:
@@ -835,7 +775,6 @@ def _postar_reels(cl, media, legenda: str) -> bool:
     container_id = None
 
     try:
-        # Tentativa 1: Resumable Upload Oficial com bytes locais (adaptado ou original)
         for v_path in candidatos_video:
             try:
                 tipo = "adaptado" if v_path == adapted_video else "original"
@@ -875,7 +814,6 @@ def _postar_reels(cl, media, legenda: str) -> bool:
             except Exception as up_err:
                 log(f"REELS: Aviso no Rupload ({up_err}).", "warning")
 
-        # Tentativa 2: Fallback via video_url direta
         if not container_id:
             log("REELS: Criando container de Reels via URL direta...")
             res = requests.post(
@@ -895,7 +833,6 @@ def _postar_reels(cl, media, legenda: str) -> bool:
             log("REELS: Falha ao obter container_id na Meta Graph API.", "error")
             return False
 
-        # Polling status
         published = False
         for _ in range(30):
             time.sleep(5)
@@ -947,6 +884,7 @@ def _postar_reels(cl, media, legenda: str) -> bool:
         if orig_video:
             _rm(orig_video)
 
+
 # =============================================================================
 # LOGIN / AUTENTICAÇÃO META GRAPH API
 # =============================================================================
@@ -956,7 +894,6 @@ def _criar_cliente():
         log("LOGIN: META_ACCESS_TOKEN e/ou INSTAGRAM_ACCOUNT_ID nao configurados.", "error")
         return None
 
-    # Teste de conectividade com a API Oficial da Meta
     try:
         url = f"https://graph.facebook.com/{META_GRAPH_VERSION}/{INSTAGRAM_ACCOUNT_ID}"
         res = requests.get(url, params={"fields": "id,username,name", "access_token": META_ACCESS_TOKEN}, timeout=15)
@@ -977,22 +914,17 @@ def _criar_cliente():
         log("LOGIN: Falha ao conectar na Meta Graph API: " + str(e), "error")
         return None
 
+
 # =============================================================================
 # AÇÃO UNITÁRIA (1 repost)
 # =============================================================================
 
-def _executar_acao(cl, conn: sqlite3.Connection, ja_usadas: set) -> dict:
-    """
-    Executa uma única ação de repost.
-    Retorna dict com resultado e atualiza ja_usadas.
-    """
+def _executar_acao(cl, conn: sqlite3.Connection, ja_usadas: set, dry_run: bool = False) -> dict:
     media = _selecionar_midia(cl, conn, ja_usadas)
     if not media:
         return {"status": "no_media"}
 
     media_id = str(media.get("id")) if isinstance(media, dict) else str(getattr(media, "id", ""))
-
-    # Marca como usada nesta sessão imediatamente
     ja_usadas.add(media_id)
 
     modo = _escolher_modo()
@@ -1004,10 +936,21 @@ def _executar_acao(cl, conn: sqlite3.Connection, ja_usadas: set) -> dict:
     elif modo == "new":
         fmt = "Story" if REPOST_STORY_ENABLED else "Reels"
         legenda = gerar_legenda_repost(caption_original, fmt)
-        log("MODO: new — IA gerou " + str(len(legenda)) + " chars")
+        log("MODO: new — Gemini gerou " + str(len(legenda)) + " chars")
     else:
         legenda = ""
         log("MODO: silent")
+
+    if dry_run:
+        log(f"[DRY-RUN] Simulacao concluida para media_id={media_id} | modo={modo} | legenda='{legenda[:100]}'")
+        return {
+            "status": "success",
+            "dry_run": True,
+            "media_id": media_id,
+            "modo": modo,
+            "legenda_preview": legenda[:120],
+            "formatos": {"story": REPOST_STORY_ENABLED, "reels": REPOST_REELS_ENABLED},
+        }
 
     resultados: dict = {}
 
@@ -1030,30 +973,27 @@ def _executar_acao(cl, conn: sqlite3.Connection, ja_usadas: set) -> dict:
         "formatos": resultados,
     }
 
+
 # =============================================================================
 # SESSÃO HUMANIZADA — múltiplas ações com comportamento variável
 # =============================================================================
 
-def run_repost_session() -> dict:
-    """
-    Executa uma sessão completa de repost com comportamento humano simulado.
-    Protegido contra concorrência via LockSimultaneo.
-    """
+def run_repost_session(once: bool = False, dry_run: bool = False) -> dict:
     _ensure_dirs()
     try:
         with LockSimultaneo(str(BOTDIR / ".repost.lock")):
-            return _executar_run_repost_session()
+            return _executar_run_repost_session(once=once, dry_run=dry_run)
     except RuntimeError as e_lock:
         log(f"LOCK: Concorrência bloqueada ({e_lock})", "warning")
         return {"status": "locked", "motivo": str(e_lock)}
 
 
-def _executar_run_repost_session() -> dict:
-    if not _dentro_do_horario():
+def _executar_run_repost_session(once: bool = False, dry_run: bool = False) -> dict:
+    if not dry_run and not _dentro_do_horario():
         log("CUTOFF: Fora do horario permitido.")
         return {"status": "cutoff"}
 
-    if _deve_descansar():
+    if not dry_run and _deve_descansar():
         log("REST DAY: Engine em descanso hoje.")
         return {"status": "rest_day"}
 
@@ -1061,27 +1001,26 @@ def _executar_run_repost_session() -> dict:
         log("CONFIG: Nenhum formato habilitado.")
         return {"status": "disabled"}
 
-    # ── Delay inicial para desacoplar do segundo exato do cron ────────────
-    _delay_inicial()
+    if not once and not dry_run:
+        _delay_inicial()
+        if not _dentro_do_horario():
+            log("CUTOFF: Entrou no horario de silencio durante delay inicial.")
+            return {"status": "cutoff"}
 
-    # ── Verificação pós-delay (pode ter entrado no cutoff durante a espera)
-    if not _dentro_do_horario():
-        log("CUTOFF: Entrou no horario de silencio durante delay inicial.")
-        return {"status": "cutoff"}
+    if once:
+        n_acoes = 1
+    else:
+        n_acoes = int(random.triangular(
+            SESSION_ACTIONS_MIN,
+            SESSION_ACTIONS_MAX,
+            SESSION_ACTIONS_MIN
+        ))
+        n_acoes = max(SESSION_ACTIONS_MIN, min(SESSION_ACTIONS_MAX, n_acoes))
 
-    # ── Sorteia quantidade de ações com peso (mais 1-2 que 3-4) ──────────
-    # Distribuição triangular favorece valores menores
-    n_acoes = int(random.triangular(
-        SESSION_ACTIONS_MIN,
-        SESSION_ACTIONS_MAX,
-        SESSION_ACTIONS_MIN  # moda = mínimo → maioria das sessões tem poucas ações
-    ))
-    n_acoes = max(SESSION_ACTIONS_MIN, min(SESSION_ACTIONS_MAX, n_acoes))
+    log("SESSAO: Planejando " + str(n_acoes) + " acao(oes) nesta sessao" + (" [DRY-RUN]" if dry_run else "") + ".")
 
-    log("SESSAO: Planejando " + str(n_acoes) + " acao(oes) nesta sessao.")
-
-    conn     = _get_conn()
-    cl       = _criar_cliente()
+    conn      = _get_conn()
+    cl        = _criar_cliente()
     ja_usadas: set = set()
 
     if not cl:
@@ -1093,33 +1032,26 @@ def _executar_run_repost_session() -> dict:
     acoes_puladas     = 0
 
     for i in range(1, n_acoes + 1):
-
-        # Recheck de horário a cada iteração
-        if not _dentro_do_horario():
+        if not dry_run and not _dentro_do_horario():
             log("CUTOFF: Sessao interrompida na acao " + str(i) + " (horario).")
             break
 
-        # Probabilidade de pular esta ação
-        if random.random() < SESSION_SKIP_PROB:
+        if not once and not dry_run and random.random() < SESSION_SKIP_PROB:
             acoes_puladas += 1
             log("SKIP: Acao " + str(i) + "/" + str(n_acoes) + " pulada (comportamento humano).")
-            # Mesmo pulando, pode haver um delay curto (humano "abriu e fechou o app")
             if random.random() < 0.5:
-                d = random.randint(5, 20)
-                time.sleep(d)
+                time.sleep(random.randint(5, 20))
             continue
 
         log("ACAO " + str(i) + "/" + str(n_acoes) + ": iniciando...")
-        resultado = _executar_acao(cl, conn, ja_usadas)
+        resultado = _executar_acao(cl, conn, ja_usadas, dry_run=dry_run)
         resultados_sessao.append(resultado)
         acoes_executadas += 1
 
-        # Probabilidade de encerrar a sessão antes do planejado
         if i < n_acoes and random.random() < SESSION_EARLY_STOP_PROB:
             log("EARLY STOP: Sessao encerrada apos acao " + str(i) + " (comportamento humano).")
             break
 
-        # Delay entre ações (apenas se ainda há próxima)
         if i < n_acoes:
             _delay_entre_acoes(i, n_acoes)
 
@@ -1127,19 +1059,20 @@ def _executar_run_repost_session() -> dict:
 
     sucessos = sum(1 for r in resultados_sessao if r.get("status") == "success")
 
-    # ── Resumo via Telegram ───────────────────────────────────────────────
-    _notificar_telegram(
-        "Repost Engine — Sessao concluida\n"
-        "Bot: " + BOTDIR.name + " | @" + IGUSER + "\n"
-        "Acoes planejadas: " + str(n_acoes) + "\n"
-        "Executadas: " + str(acoes_executadas) +
-        " | Puladas: " + str(acoes_puladas) +
-        " | Sucesso: " + str(sucessos)
-    )
+    if not dry_run:
+        _notificar_telegram(
+            "Repost Engine — Sessao concluida\n"
+            "Bot: " + BOTDIR.name + " | @" + IGUSER + "\n"
+            "Acoes planejadas: " + str(n_acoes) + "\n"
+            "Executadas: " + str(acoes_executadas) +
+            " | Puladas: " + str(acoes_puladas) +
+            " | Sucesso: " + str(sucessos)
+        )
 
     return {
         "status":           "success" if sucessos > 0 else ("noop" if acoes_executadas == 0 else "error"),
         "bot":              BOTDIR.name,
+        "dry_run":          dry_run,
         "acoes_planejadas": n_acoes,
         "acoes_executadas": acoes_executadas,
         "acoes_puladas":    acoes_puladas,
@@ -1148,7 +1081,6 @@ def _executar_run_repost_session() -> dict:
     }
 
 
-# Alias de compatibilidade com v2
 run_repost_cycle = run_repost_session
 
 # =============================================================================
@@ -1156,11 +1088,16 @@ run_repost_cycle = run_repost_session
 # =============================================================================
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Repost Engine v3.1 (Gemini + Engajamento)")
+    parser.add_argument("--once", action="store_true", help="Executa apenas 1 ação sem delay inicial")
+    parser.add_argument("--dry-run", action="store_true", help="Simula a seleção e legenda sem postar nem gravar no banco")
+    args = parser.parse_args()
+
     log("=" * 60)
-    log("REPOST ENGINE v3 — bot: " + BOTDIR.name)
+    log("REPOST ENGINE v3.1 — bot: " + BOTDIR.name)
     log("=" * 60)
     try:
-        resultado = run_repost_session()
+        resultado = run_repost_session(once=args.once, dry_run=args.dry_run)
         log("SESSAO FINALIZADA: " + str(resultado))
     except Exception as e:
         log("CRITICO: " + str(e), "error")
