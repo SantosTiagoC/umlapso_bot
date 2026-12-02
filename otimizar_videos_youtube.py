@@ -3,11 +3,10 @@
 """
 otimizar_videos_youtube.py - Analisador e Otimizador de Títulos e Descrições para o YouTube (@um.lapso).
 - Conecta via YouTube Data API v3 com gerenciamento de canal.
-- Recupera todos os vídeos publicados no canal via playlist de uploads (baixo consumo de quota).
-- Avalia cada título e descrição com Gemini (Free Tier) segundo critérios de alto CTR e retenção.
-- Reescreve títulos magnéticos e descrições estruturadas para os vídeos com títulos mornos/fracos.
-- Preserva timestamps e capítulos existentes nas descrições.
-- Suporta modo preview (--preview) com relatório detalhado e modo de aplicação oficial (--aplicar).
+- Recupera todos os vídeos publicados sem duplicidade de ID.
+- Avalia cada título e descrição com Gemini segundo critérios de alto CTR e retenção.
+- Preserva timestamps e capítulos existentes sem duplicá-los no corpo do texto.
+- Normaliza hashtags (#umlapso) e limpa tags.
 """
 
 import os
@@ -39,10 +38,6 @@ SCOPES = [
 
 
 def obter_cliente_youtube(forcar_reauth: bool = False) -> Any:
-    """
-    Obtém cliente autenticado do YouTube Data API v3.
-    Se o token for inválido para o escopo ampliado ou se forcar_reauth for True, abre autenticação no navegador para autorizar o canal.
-    """
     token_candidates = [
         os.path.join(ROOT_DIR, "token_youtube.json"),
         os.path.join(ROOT_DIR, "config", "token_youtube.json"),
@@ -118,10 +113,6 @@ def obter_cliente_youtube(forcar_reauth: bool = False) -> Any:
 
 
 def listar_todos_videos_canal(youtube: Any, limite: Optional[int] = None) -> List[Dict[str, Any]]:
-    """
-    Recupera os vídeos publicados no canal utilizando a playlist de uploads do próprio canal.
-    Custo de quota: apenas 1 unidade por página de 50 itens.
-    """
     logger.info("[*] Identificando o canal autenticado no YouTube...")
     res_canal = youtube.channels().list(mine=True, part="contentDetails,snippet").execute()
     items_canal = res_canal.get("items", [])
@@ -135,6 +126,7 @@ def listar_todos_videos_canal(youtube: Any, limite: Optional[int] = None) -> Lis
     logger.info(f"[+] Canal conectado: {nome_canal} (Uploads Playlist: {uploads_playlist_id})")
 
     videos = []
+    ids_vistos = set()
     page_token = None
 
     logger.info("[*] Buscando histórico de vídeos publicados no canal...")
@@ -150,7 +142,12 @@ def listar_todos_videos_canal(youtube: Any, limite: Optional[int] = None) -> Lis
         for it in itens:
             v_id = it.get("contentDetails", {}).get("videoId")
             snippet = it.get("snippet", {})
-            if v_id and snippet.get("title") != "Private video" and snippet.get("title") != "Deleted video":
+            if (
+                v_id
+                and v_id not in ids_vistos
+                and snippet.get("title") not in ("Private video", "Deleted video")
+            ):
+                ids_vistos.add(v_id)
                 videos.append({
                     "id": v_id,
                     "titulo_original": snippet.get("title", ""),
@@ -169,7 +166,7 @@ def listar_todos_videos_canal(youtube: Any, limite: Optional[int] = None) -> Lis
         if not page_token:
             break
 
-    logger.info(f"[+] {len(videos)} vídeos localizados. Coletando metadados completos (tags, categorias)...")
+    logger.info(f"[+] {len(videos)} vídeos únicos localizados. Coletando metadados completos...")
     videos_completos = []
     for i in range(0, len(videos), 50):
         lote = videos[i:i + 50]
@@ -199,44 +196,67 @@ def extrair_capitulos_preservados(descricao: str) -> str:
     """Extrai blocos de timestamps/capítulos existentes na descrição para não perdê-los."""
     linhas = descricao.splitlines()
     linhas_capitulos = []
-    em_capitulos = False
-
     padrao_tempo = re.compile(r"^\s*(\d{1,2}:\d{2}(?::\d{2})?)\s+[-–—]?\s*(.+)$")
 
     for l in linhas:
-        if "capítulo" in l.lower() or "capitulo" in l.lower() or "timestamps" in l.lower():
-            em_capitulos = True
-            linhas_capitulos.append(l)
-            continue
         if padrao_tempo.match(l):
-            em_capitulos = True
-            linhas_capitulos.append(l)
-            continue
-        if em_capitulos and not l.strip():
-            continue
+            linhas_capitulos.append(l.strip())
 
     if len(linhas_capitulos) >= 2:
-        return "\n".join(linhas_capitulos).strip()
+        return "CAPÍTULOS:\n" + "\n".join(linhas_capitulos)
     return ""
 
 
+def higienizar_descricao_final(descricao_ia: str, capitulos_existentes: str, eh_short: bool) -> str:
+    """
+    Limpa hashtags quebradas (#um.lapso -> #umlapso), remove capítulos duplicados
+    no meio do texto corrido e anexa o bloco oficial de capítulos limpo ao final.
+    """
+    desc = (descricao_ia or "").strip()
+
+    # Corrige hashtags com ponto ou espaço indevido
+    desc = re.sub(r"#um\.lapso\b", "#umlapso", desc, flags=re.IGNORECASE)
+    desc = re.sub(r"#um_lapso\b", "#umlapso", desc, flags=re.IGNORECASE)
+    desc = re.sub(r"#misterios_\s+cosmicos\b", "#misterioscosmicos", desc, flags=re.IGNORECASE)
+
+    if capitulos_existentes:
+        # Remove qualquer bloco de CAPÍTULOS inline ou duplicado gerado pela IA
+        desc = re.sub(r"CAP[ÍI]TULOS\s*:[\s\S]*$", "", desc, flags=re.IGNORECASE).strip()
+        desc = re.sub(r"\s*---\s*Inscreva-se no canal @um\.lapso[\s\S]*$", "", desc, flags=re.IGNORECASE).strip()
+        desc = f"{desc}\n\n{capitulos_existentes}\n\n---\nInscreva-se no canal @um.lapso para explorar os maiores mistérios do universo e da ciência."
+    elif eh_short and "#shorts" not in desc.lower():
+        desc = f"{desc}\n\n#shorts"
+
+    return desc.strip()
+
+
 def avaliar_e_otimizar_video_ia(video: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Avalia a atratividade do vídeo com Gemini (Free Tier) e produz versão de alto CTR se necessário.
-    """
     titulo_antigo = video["titulo_original"]
     desc_antiga = video["descricao_original"]
     eh_short = "#Shorts" in titulo_antigo or "#shorts" in titulo_antigo or "#Shorts" in desc_antiga
     capitulos_existentes = extrair_capitulos_preservados(desc_antiga)
 
     try:
-        return avaliar_otimizacao_youtube(
+        res = avaliar_otimizacao_youtube(
             titulo_atual=titulo_antigo,
             descricao_atual=desc_antiga,
             eh_short=eh_short,
             visualizacoes=video.get("visualizacoes", 0),
             capitulos_existentes=capitulos_existentes,
         )
+        res["descricao_otimizada"] = higienizar_descricao_final(
+            res.get("descricao_otimizada", desc_antiga),
+            capitulos_existentes=capitulos_existentes,
+            eh_short=eh_short,
+        )
+        if not eh_short:
+            res["titulo_otimizado"] = (
+                res.get("titulo_otimizado", titulo_antigo)
+                .replace("#Shorts", "")
+                .replace("#shorts", "")
+                .strip()
+            )
+        return res
     except Exception as e:
         logger.warning(f"[!] Falha ao otimizar vídeo '{titulo_antigo}': {e}")
         return {
@@ -257,13 +277,13 @@ def aplicar_atualizacao_video(
     tags: List[str],
     categoria_id: str = "27",
 ) -> bool:
-    """Atualiza o snippet do vídeo no YouTube via videos().update."""
+    tags_limpas = [t.strip() for t in tags if t and t.strip()][:30]
     body = {
         "id": video_id,
         "snippet": {
             "title": novo_titulo[:100],
             "description": nova_descricao,
-            "tags": tags[:30],
+            "tags": tags_limpas,
             "categoryId": categoria_id,
         },
     }
@@ -282,7 +302,6 @@ def executar_otimizacao_canal(
     video_id_especifico: Optional[str] = None,
     forcar_reauth: bool = False,
 ):
-    """Fluxo principal de auditoria e otimização dos vídeos do YouTube."""
     if not os.getenv("GEMINI_API_KEY", "").strip():
         raise RuntimeError("GEMINI_API_KEY ausente no arquivo .env.")
 
@@ -360,7 +379,7 @@ def executar_otimizacao_canal(
         print(f"TÍTULO ATUAL         : {t_antigo}")
         if deve_otimizar:
             print(f"TÍTULO SUGERIDO      : \033[92m{t_novo}\033[0m")
-            print(f"PRÉVIA DA DESCRIÇÃO  :\n{d_nova[:200]}...")
+            print(f"PRÉVIA DA DESCRIÇÃO  :\n{d_nova[:220]}...")
         else:
             print("Status               : Título e descrição já possuem bom potencial de retenção.")
         print("-" * 70 + "\n")
