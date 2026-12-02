@@ -2,12 +2,13 @@
 # -*- coding: utf-8 -*-
 """
 roteiro_imagens.py - Gerador de Roteiro de 8 a 10 Cenas para o Modo Imagens do @um.lapso.
-Consome o estoque de temas (estoque_temas.txt), grava no histórico (historico_temas.txt)
-e produz JSON estruturado via Gemini (Free Tier) com 8 a 10 cenas (~45s a 55s de narração, 120 a 150 palavras).
+- Consome o estoque de temas e aprende com data/insights_resumo.json (métricas reais IG + YT).
+- Alterna paletas visuais de alto contraste para evitar capas escuras repetitivas na grade.
 """
 
 import os
 import re
+import json
 import logging
 from typing import Optional, Dict, Any
 from pydantic import BaseModel, Field
@@ -31,7 +32,7 @@ class CenaRoteiro(BaseModel):
     id: int = Field(description="Número sequencial da cena (1 a 10)")
     texto_fala: str = Field(description="Fala narrada da cena (13 a 17 palavras) com pontuação final (. ? !)")
     prompt_imagem_en: str = Field(
-        description="Prompt visual detalhado em inglês, 9:16 vertical, dark surrealism cinematic, sem texto"
+        description="Prompt visual detalhado em inglês, 9:16 vertical, alto contraste e iluminação variada, sem texto"
     )
 
 
@@ -41,6 +42,18 @@ class RoteiroCenasUmlapso(BaseModel):
     descricao: str = Field(description="Sinopse rápida em 1 a 2 linhas com chamada provocativa")
     legenda_seo: str = Field(description="Gancho de texto magnético + 3 a 5 hashtags cirúrgicas")
     cenas: list[CenaRoteiro] = Field(description="Lista obrigatória com 8 a 10 cenas cinematográficas")
+
+
+def _carregar_insights_recentes() -> str:
+    caminho = os.path.join(ROOT_DIR, "data", "insights_resumo.json")
+    if not os.path.exists(caminho):
+        return ""
+    try:
+        with open(caminho, "r", encoding="utf-8") as f:
+            dados = json.load(f)
+        return (dados.get("texto_resumo") or "").strip()
+    except Exception:
+        return ""
 
 
 def obter_tema(tema_custom: Optional[str] = None) -> str:
@@ -58,10 +71,6 @@ def obter_tema(tema_custom: Optional[str] = None) -> str:
 
 
 def sanitizar_texto_fala(texto: str, eh_ultima_cena: bool = False) -> str:
-    """
-    Higieniza o texto falado e garante que termine obrigatoriamente com pontuação
-    completa (. ? !), impedindo qualquer frase truncada no meio.
-    """
     s = (texto or "").strip()
     s = re.sub(r'["\r\n\t]+', ' ', s).strip()
     if not s:
@@ -78,57 +87,55 @@ def sanitizar_texto_fala(texto: str, eh_ultima_cena: bool = False) -> str:
 
 def gerar_roteiro_cenas(tema: str) -> Dict[str, Any]:
     """
-    Gera de 8 a 10 cenas cinematográficas no estilo @um.lapso via Gemini (Free Tier).
-    Total entre 120 e 150 palavras (~45s a 55s de narração fluida), sempre no singular ('você').
+    Gera de 8 a 10 cenas cinematográficas no estilo @um.lapso via Gemini.
+    Usa insights reais de performance e varia a iluminação visual para alto CTR.
     """
     from google.genai import types
 
     client = _get_client()
+    insights_txt = _carregar_insights_recentes()
+    bloco_insights = (
+        f"\nDADOS REAIS DE PERFORMANCE DO CANAL (replique o estilo dos vencedores e evite os fracos):\n{insights_txt}\n"
+        if insights_txt else ""
+    )
 
-    system_prompt = """
-Você é o roteirista sênior e estrategista de retenção do canal '@um.lapso' (Mundo Improvável / Curiosidades Cósmicas / Paradoxos Científicos no TikTok, Reels e YouTube Shorts).
-Sua missão é criar um roteiro cinematográfico de ALTÍSSIMA RETENÇÃO E ENGAJAMENTO contendo OBRIGATORIAMENTE entre 8 e 10 cenas curtas (~45s a 55s no total).
-
+    system_prompt = f"""
+Você é o roteirista sênior e estrategista de retenção do canal '@um.lapso' (Mundo Improvável / Catástrofes Físicas / Paradoxos Científicos no TikTok, Reels e YouTube Shorts).
+Sua missão é criar um roteiro cinematográfico de ALTÍSSIMA RETENÇÃO E CTR contendo OBRIGATORIAMENTE entre 8 e 10 cenas curtas (~45s a 55s no total).
+{bloco_insights}
 REGRAS ESTRITAS DE RETENÇÃO E PSICOLOGIA DE FEED:
 
 1. GANCHO DE CHOQUE NOS PRIMEIROS 3 SEGUNDOS (Cena 1):
-   - PROIBIDO TERMINANTEMENTE começar com clichês lentos como: "Imagine que você...", "Você já parou para pensar...", "Neste vídeo...", "E se...", "Existe um lugar...", "O universo guarda...".
-   - A Cena 1 DEVE começar no meio da consequência física mais chocante, com um dado visceral, tempo limite ou afirmação contraintuitiva imediata que paralisa a rolagem do feed.
-   - Exemplos de Cena 1 obrigatória:
-     * "Em menos de 4 minutos, todo o oxigênio dos seus pulmões seria sugado para o vácuo se isso acontecesse."
-     * "A temperatura na sua pele saltaria para 800 graus antes mesmo do som da explosão alcançar seus ouvidos."
-     * "Se a gravidade falhasse por três segundos, você seria arremessado ao espaço a mais de mil quilômetros por hora."
+   - PROIBIDO começar com clichês lentos: "Imagine que você...", "Você já parou para pensar...", "Neste vídeo...", "E se...", "Existe um lugar...".
+   - A Cena 1 DEVE começar no meio da consequência física mais chocante, com um dado visceral, tempo limite ou evento visual imediato que paralisa a rolagem do feed.
 
-2. LINGUAGEM CONCRETA E VISCERAL (ZERO POESIA ABSTRATA OU VAGA):
-   - PROIBIDO usar devaneios vazios como "a essência do cosmo se transforma", "mistérios que desafiam a compreensão", "o tempo se torna uma ilusão".
-   - Use SEMPRE fatos físicos e sensoriais tangíveis: o que acontece com a carne, os ossos, a água dos oceanos, a atmosfera, o aço dos prédios, a temperatura e a gravidade.
-   - Fale SEMPRE no singular direcionado ao espectador ("você sente", "você observa", "seu corpo"). NUNCA use "nós", "galera" ou "vocês".
+2. LINGUAGEM CONCRETA E VISCERAL (ZERO POESIA ABSTRATA):
+   - PROIBIDO usar devaneios vazios como "a essência do cosmo se transforma" ou "mistérios que desafiam a compreensão".
+   - Use SEMPRE impactos físicos tangíveis: oceanos secando, crosta terrestre rachando, neve cobrindo cidades, metais derretendo, pressão atmosférica e sobrevivência humana.
+   - Fale SEMPRE no singular direcionado ao espectador ("você sente", "você observa", "seu corpo").
 
 3. ESTRUTURA DE ESCALADA / LINHA DO TEMPO (Cenas 2 a 8/9):
-   - Conduza a narrativa como uma linha do tempo implacável de causa e efeito (ex.: "Nos primeiros segundos...", "Após 10 minutos...", "Ao cair da primeira noite...", "No terceiro dia...").
-   - Cada cena eleva a tensão com uma nova consequência inevitável, bizarra e cientificamente plausível.
+   - Conduza a narrativa como uma linha do tempo implacável de causa e efeito ("Nos primeiros segundos...", "Após 10 minutos...", "Ao cair da primeira noite...", "No terceiro dia...").
 
 4. FINAL COM CTA POLARIZADOR + GANCHO DE LOOP (Última Cena):
-   - A última cena DEVE terminar com uma pergunta curta, polarizadora e de escolha binária que force o espectador a debater nos comentários.
-   - Exemplo: "Você tentaria sobreviver na superfície congelada ou arriscaria descer para os bunkers subterrâneos? Deixe sua escolha."
-   - Conecte o sentido da última fala de volta com o gancho da Cena 1, criando uma transição perfeita para quem reassiste em loop.
+   - Termine com uma pergunta curta de escolha binária que force debate nos comentários, conectando com o gancho da Cena 1.
 
 5. EXTENSÃO E PONTUAÇÃO OBRIGATÓRIA:
-   - Exatamente entre 8 e 10 cenas.
-   - Cada cena DEVE ter entre 13 e 17 palavras (total geral entre 120 e 150 palavras, ideal para ~45s a 55s de narração cadenciada).
-   - NUNCA deixe frases cortadas ou sem sentido. TODAS as falas DEVEM terminar com pontuação (. ? ou !).
+   - Exatamente entre 8 e 10 cenas, cada uma com 13 a 17 palavras (total entre 120 e 150 palavras).
+   - TODAS as falas DEVEM terminar com pontuação (. ? ou !).
 
-6. PROMPTS VISUAIS (prompt_imagem_en):
-   - Para cada cena, crie um 'prompt_imagem_en' altamente descritivo e cinematográfico em inglês, focado na ação física descrita na cena.
-   - Estilo: Dark surrealism cinematic, 9:16 vertical framing, atmospheric cosmic lighting, high contrast, dramatic shadows, photorealistic 8k, Unreal Engine 5 render, SEM NENHUM TEXTO, LETRAS, BORDAS OU SUBTÍTULOS.
+6. DIREÇÃO VISUAL DE ALTO CTR (PROIBIDO DEIXAR TODAS AS CENAS ESCURAS):
+   - Para evitar capas repetitivas e escuras no feed, a CENA 1 (que vira a thumbnail do Short) DEVE ter iluminação vibrante, alto contraste e sujeito focal claro/iluminado (ex.: luz solar dourada intensa, contraste extremo entre gelo brilhante e lava laranja, plano aberto diurno de megacidade ou oceano recuando sob céu claro).
+   - Varie a atmosfera visual entre as cenas (alternando cenas diurnas hiper-realistas, planos aéreos em escala monumental, close-up macro detalhado e contrastes quentes/frios), nunca repetindo o mesmo cenário.
+   - Sempre incluir: "9:16 vertical framing, hyper-realistic 8k photography, dramatic high contrast lighting, vivid colors, crisp details, no text, no letters, no watermark".
 
 7. METADADOS E SEO:
-   - 'titulo': Título magnético e intrigante de alto CTR (máximo 60 caracteres).
+   - 'titulo': Título magnético de alto CTR (máx 60 caracteres), direto e intrigante.
    - 'descricao': Sinopse rápida em 1 a 2 linhas com chamada provocativa.
-   - 'legenda_seo': Gancho de texto magnético + 3 a 5 hashtags cirúrgicas (ex: #umlapso #misterio #curiosidades #universo #paradoxo).
+   - 'legenda_seo': Gancho de texto magnético + 3 a 5 hashtags cirúrgicas (#umlapso #curiosidades #ciencia #universo).
 """
 
-    logger.info(f"[*] Gerando roteiro expandido de 8 a 10 cenas (~45-55s) via Gemini para: '{tema}'...")
+    logger.info(f"[*] Gerando roteiro de 8 a 10 cenas (~45-55s) via Gemini para: '{tema}'...")
     response = _gerar_com_fallback(
         client=client,
         contents=f"Crie um roteiro cinematográfico completo de 8 a 10 cenas para o tema: {tema}",
@@ -144,7 +151,6 @@ REGRAS ESTRITAS DE RETENÇÃO E PSICOLOGIA DE FEED:
 
     cenas = dados.get("cenas", [])
     if len(cenas) > 10:
-        logger.info(f"[*] Roteiro gerado com {len(cenas)} cenas. Ajustando para o teto de 10 cenas.")
         cenas = cenas[:10]
 
     cenas_validadas = []
@@ -154,16 +160,15 @@ REGRAS ESTRITAS DE RETENÇÃO E PSICOLOGIA DE FEED:
     for i, c in enumerate(cenas):
         c_id = i + 1
         eh_ultima = (i == total_cenas - 1)
-        texto_original = c.get("texto_fala", "")
-        texto_limpo = sanitizar_texto_fala(texto_original, eh_ultima_cena=eh_ultima)
+        texto_limpo = sanitizar_texto_fala(c.get("texto_fala", ""), eh_ultima_cena=eh_ultima)
         prompt_en = (
             c.get("prompt_imagem_en", "").strip()
-            or f"Dark surreal cinematic visual of {tema}, 9:16 vertical, photorealistic 8k, cosmic mystery"
+            or f"Hyper-realistic 8k dramatic daylight scene of {tema}, 9:16 vertical, vivid high contrast, no text"
         )
+        if "no text" not in prompt_en.lower():
+            prompt_en += ", no text, no letters, no watermark"
 
-        palavras = texto_limpo.split()
-        total_palavras += len(palavras)
-
+        total_palavras += len(texto_limpo.split())
         cenas_validadas.append({
             "id": c_id,
             "texto_fala": texto_limpo,
@@ -174,9 +179,9 @@ REGRAS ESTRITAS DE RETENÇÃO E PSICOLOGIA DE FEED:
     dados["tema"] = tema
     dados["titulo"] = (dados.get("titulo") or tema)[:60]
     dados["descricao"] = (dados.get("descricao") or "").strip()
-    dados["legenda_seo"] = (dados.get("legenda_seo") or "#umlapso #misterio #curiosidades #universo").strip()
+    dados["legenda_seo"] = (dados.get("legenda_seo") or "#umlapso #curiosidades #ciencia #universo").strip()
 
     logger.info(
-        f"[+] Roteiro estruturado: {len(cenas_validadas)} cenas | {total_palavras} palavras no total | Título: \"{dados.get('titulo')}\""
+        f"[+] Roteiro estruturado: {len(cenas_validadas)} cenas | {total_palavras} palavras | Título: \"{dados.get('titulo')}\""
     )
     return dados
